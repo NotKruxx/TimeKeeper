@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -9,36 +11,58 @@ import '../../data/models/hours_worked_model.dart';
 
 class DataCacheProvider extends ChangeNotifier {
   DataCacheProvider() {
+    // Ascolta il ripristino e i cambiamenti della sessione Supabase.
+    _authSubscription =
+        Supabase.instance.client.auth.onAuthStateChange.listen((data) async {
+      if (data.session != null) {
+        debugPrint('[DataCacheProvider] Sessione Supabase disponibile');
+
+        await refreshAndGenerate();
+      }
+    });
+
     _init();
   }
+
+  StreamSubscription? _authSubscription;
 
   List<AziendaModel> _aziende = [];
   List<HoursWorkedModel> _hours = [];
   List<Map<String, dynamic>> _deletedShifts = [];
-  
+
   bool _isLoading = false;
+  bool _isGeneratingShifts = false;
 
   List<AziendaModel> get aziende => _aziende;
   List<HoursWorkedModel> get hours => _hours;
   bool get isLoading => _isLoading;
 
+  // ─── INIT ────────────────────────────────────────────────────────────────
+
   Future<void> _init() async {
     await refresh();
-    await _generateAutomaticShifts();
+
+    if (Supabase.instance.client.auth.currentUser != null) {
+      await _generateAutomaticShifts();
+    }
 
     Connectivity().onConnectivityChanged.listen((result) {
-      final isConnected = result is List 
-          ? (result as List).any((r) => r != ConnectivityResult.none)
+      final isConnected = result is List
+          ? result.any((r) => r != ConnectivityResult.none)
           : result != ConnectivityResult.none;
 
       if (isConnected) {
         OfflineWriteQueue.instance.processQueue().then((_) async {
           await refresh();
-          await _generateAutomaticShifts(); // 🔥 re-run dopo sync
+          await _generateAutomaticShifts();
+
+          debugPrint('[DataCacheProvider] Sincronizzazione completata');
         });
       }
     });
   }
+
+  // ─── REFRESH ─────────────────────────────────────────────────────────────
 
   Future<void> refresh() async {
     _isLoading = true;
@@ -47,20 +71,22 @@ class DataCacheProvider extends ChangeNotifier {
     try {
       final client = Supabase.instance.client;
       final uid = client.auth.currentUser?.id;
-      
+
       if (uid == null) {
         _aziende.clear();
         _hours.clear();
         _deletedShifts.clear();
-        _isLoading = false;
-        notifyListeners();
-        return; 
+
+        return;
       }
 
       final results = await Future.wait([
         client.from('aziende').select().eq('user_id', uid),
         client.from('hours_worked').select().eq('user_id', uid),
-        client.from('deleted_shifts').select('day_key, azienda_uuid').eq('user_id', uid),
+        client
+            .from('deleted_shifts')
+            .select('day_key, azienda_uuid')
+            .eq('user_id', uid),
       ]);
 
       _aziende = (results[0] as List)
@@ -74,7 +100,6 @@ class DataCacheProvider extends ChangeNotifier {
       _deletedShifts = (results[2] as List)
           .map((e) => e as Map<String, dynamic>)
           .toList();
-      
     } catch (e) {
       debugPrint('[DataCacheProvider] Refresh error: $e');
     } finally {
@@ -83,142 +108,191 @@ class DataCacheProvider extends ChangeNotifier {
     }
   }
 
+  // ─── REFRESH + GENERATE ──────────────────────────────────────────────────
+
+  Future<void> refreshAndGenerate() async {
+    await refresh();
+
+    if (Supabase.instance.client.auth.currentUser != null) {
+      await _generateAutomaticShifts();
+    }
+  }
+
+  // ─── AUTOMATIC SHIFTS ───────────────────────────────────────────────────
+
   Future<void> _generateAutomaticShifts() async {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
+    // Evita due generazioni contemporanee.
+    if (_isGeneratingShifts) return;
 
-    bool addedNewShifts = false;
+    _isGeneratingShifts = true;
 
-    for (final az in _aziende) {
-      final config = az.scheduleConfig;
+    try {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
 
-      if (config['auto_generate'] != true) continue;
+      bool addedNewShifts = false;
 
-      final sinceStr = config['auto_generate_since'] as String?;
-      if (sinceStr == null) continue;
+      for (final az in _aziende) {
+        final config = az.scheduleConfig;
 
-      final workDays = (config['work_days'] as List?)?.cast<int>() ?? [];
-      final startTimeStr = config['start_time'] as String?;
-      final endTimeStr = config['end_time'] as String?;
-      final lunchBreak = config['lunch_break'] as int? ?? 60;
+        if (config['auto_generate'] != true) continue;
 
-      if (workDays.isEmpty || startTimeStr == null || endTimeStr == null) continue;
+        final sinceStr = config['auto_generate_since'] as String?;
+        if (sinceStr == null) continue;
 
-      final parsed = DateTime.parse(sinceStr).toLocal();
-      DateTime currentDay = DateTime(parsed.year, parsed.month, parsed.day);
+        final workDays =
+            (config['work_days'] as List?)?.cast<int>() ?? [];
 
-      while (currentDay.isBefore(today) || currentDay == today) {
+        final startTimeStr = config['start_time'] as String?;
+        final endTimeStr = config['end_time'] as String?;
+        final lunchBreak = config['lunch_break'] as int? ?? 60;
 
-        if (!workDays.contains(currentDay.weekday)) {
-          currentDay = currentDay.add(const Duration(days: 1));
+        if (workDays.isEmpty ||
+            startTimeStr == null ||
+            endTimeStr == null) {
           continue;
         }
 
-        final dayKey = DateFormat('yyyy-MM-dd').format(currentDay);
+        final parsed = DateTime.parse(sinceStr).toLocal();
 
-        final isBlacklisted = _deletedShifts.any(
-          (d) => d['day_key'] == dayKey && d['azienda_uuid'] == az.uuid
-        );
+        DateTime currentDay =
+            DateTime(parsed.year, parsed.month, parsed.day);
 
-        if (isBlacklisted) {
-          currentDay = currentDay.add(const Duration(days: 1));
-          continue;
-        }
-
-        final exists = _hours.any((h) {
-          final hLocal = h.startTime.toLocal();
-          return h.aziendaUuid == az.uuid &&
-                 hLocal.year == currentDay.year &&
-                 hLocal.month == currentDay.month &&
-                 hLocal.day == currentDay.day;
-        });
-
-        if (!exists) {
-          final sParts = startTimeStr.split(':');
-          final eParts = endTimeStr.split(':');
-
-          DateTime sTime = DateTime(
-            currentDay.year,
-            currentDay.month,
-            currentDay.day,
-            int.parse(sParts[0]),
-            int.parse(sParts[1]),
-          );
-
-          DateTime eTime = DateTime(
-            currentDay.year,
-            currentDay.month,
-            currentDay.day,
-            int.parse(eParts[0]),
-            int.parse(eParts[1]),
-          );
-
-          if (eTime.isBefore(sTime)) {
-            eTime = eTime.add(const Duration(days: 1));
+        // Include anche il giorno corrente.
+        while (!currentDay.isAfter(today)) {
+          if (!workDays.contains(currentDay.weekday)) {
+            currentDay = currentDay.add(const Duration(days: 1));
+            continue;
           }
 
-          final newShift = HoursWorkedModel.create(
-            userId: az.userId,
-            aziendaUuid: az.uuid,
-            startTime: sTime,
-            endTime: eTime,
-            lunchBreak: lunchBreak,
-            notes: 'Turno generato automaticamente',
+          final dayKey = DateFormat('yyyy-MM-dd').format(currentDay);
+
+          // Controlla se il turno è stato eliminato manualmente.
+          final isBlacklisted = _deletedShifts.any(
+            (d) =>
+                d['day_key'] == dayKey &&
+                d['azienda_uuid'] == az.uuid,
           );
 
-          try {
-            await Supabase.instance.client.from('hours_worked').upsert(
-              newShift.toSupabase(),
-              onConflict: 'uuid',
+          if (isBlacklisted) {
+            currentDay = currentDay.add(const Duration(days: 1));
+            continue;
+          }
+
+          // Controlla se esiste già un turno per quel giorno.
+          final exists = _hours.any((h) {
+            final hLocal = h.startTime.toLocal();
+
+            return h.aziendaUuid == az.uuid &&
+                hLocal.year == currentDay.year &&
+                hLocal.month == currentDay.month &&
+                hLocal.day == currentDay.day;
+          });
+
+          if (!exists) {
+            final sParts = startTimeStr.split(':');
+            final eParts = endTimeStr.split(':');
+
+            DateTime sTime = DateTime(
+              currentDay.year,
+              currentDay.month,
+              currentDay.day,
+              int.parse(sParts[0]),
+              int.parse(sParts[1]),
             );
 
-            _hours.add(newShift);
-            addedNewShifts = true;
+            DateTime eTime = DateTime(
+              currentDay.year,
+              currentDay.month,
+              currentDay.day,
+              int.parse(eParts[0]),
+              int.parse(eParts[1]),
+            );
 
-            debugPrint('✅ Creato turno: $dayKey');
+            // Gestisce i turni che terminano dopo mezzanotte.
+            if (eTime.isBefore(sTime)) {
+              eTime = eTime.add(const Duration(days: 1));
+            }
 
-          } on PostgrestException catch (e) {
-            if (e.code != '23505') {
+            final newShift = HoursWorkedModel.create(
+              userId: az.userId,
+              aziendaUuid: az.uuid,
+              startTime: sTime,
+              endTime: eTime,
+              lunchBreak: lunchBreak,
+              notes: 'Turno generato automaticamente',
+            );
+
+            try {
+              await Supabase.instance.client
+                  .from('hours_worked')
+                  .upsert(
+                newShift.toSupabase(),
+                onConflict: 'uuid',
+              );
+
+              _hours.add(newShift);
+              addedNewShifts = true;
+
+              debugPrint('✅ Creato turno: $dayKey');
+            } on PostgrestException catch (e) {
+              debugPrint(
+                '[DataCacheProvider] Errore Supabase: ${e.message}',
+              );
+
+              if (e.code != '23505') {
+                await OfflineWriteQueue.instance.enqueue(
+                  table: 'hours_worked',
+                  action: 'insert',
+                  data: newShift.toSupabase(),
+                );
+              }
+            } catch (e) {
+              debugPrint(
+                '[DataCacheProvider] Errore creazione turno: $e',
+              );
+
               await OfflineWriteQueue.instance.enqueue(
                 table: 'hours_worked',
                 action: 'insert',
                 data: newShift.toSupabase(),
               );
             }
-          } catch (e) {
-            await OfflineWriteQueue.instance.enqueue(
-              table: 'hours_worked',
-              action: 'insert',
-              data: newShift.toSupabase(),
-            );
           }
+
+          currentDay = currentDay.add(const Duration(days: 1));
         }
-
-        currentDay = currentDay.add(const Duration(days: 1));
       }
-    }
 
-    if (addedNewShifts) {
-      notifyListeners();
+      if (addedNewShifts) {
+        notifyListeners();
+      }
+    } finally {
+      _isGeneratingShifts = false;
     }
   }
 
-  // ─── Azienda Mutations ───────────────────────────────────────────────────
+  // ─── AZIENDA MUTATIONS ───────────────────────────────────────────────────
+
   Future<void> saveAzienda(AziendaModel model) async {
     final index = _aziende.indexWhere((e) => e.uuid == model.uuid);
+
     if (index >= 0) {
       _aziende[index] = model;
     } else {
       _aziende.add(model);
     }
+
     notifyListeners();
 
     try {
-      await Supabase.instance.client.from('aziende').upsert(model.toSupabase());
+      await Supabase.instance.client
+          .from('aziende')
+          .upsert(model.toSupabase());
     } catch (e) {
       await OfflineWriteQueue.instance.enqueue(
         table: 'aziende',
-        action: 'insert', 
+        action: 'insert',
         data: model.toSupabase(),
       );
     }
@@ -226,18 +300,23 @@ class DataCacheProvider extends ChangeNotifier {
     await _generateAutomaticShifts();
   }
 
-  // ─── Hours Mutations ─────────────────────────────────────────────────────
+  // ─── HOURS MUTATIONS ────────────────────────────────────────────────────
+
   Future<void> saveHour(HoursWorkedModel model) async {
     final index = _hours.indexWhere((e) => e.uuid == model.uuid);
+
     if (index >= 0) {
       _hours[index] = model;
     } else {
       _hours.add(model);
     }
+
     notifyListeners();
 
     try {
-      await Supabase.instance.client.from('hours_worked').upsert(
+      await Supabase.instance.client
+          .from('hours_worked')
+          .upsert(
         model.toSupabase(),
         onConflict: 'uuid',
       );
@@ -250,7 +329,8 @@ class DataCacheProvider extends ChangeNotifier {
     }
   }
 
-  // ─── Delete ──────────────────────────────────────────────────────────────
+  // ─── DELETE AZIENDA ──────────────────────────────────────────────────────
+
   Future<void> deleteAzienda(String uuid) async {
     _aziende.removeWhere((e) => e.uuid == uuid);
     notifyListeners();
@@ -269,6 +349,8 @@ class DataCacheProvider extends ChangeNotifier {
     }
   }
 
+  // ─── DELETE HOUR ─────────────────────────────────────────────────────────
+
   Future<void> deleteHour(String uuid) async {
     _hours.removeWhere((e) => e.uuid == uuid);
     notifyListeners();
@@ -285,5 +367,13 @@ class DataCacheProvider extends ChangeNotifier {
         data: {'uuid': uuid},
       );
     }
+  }
+
+  // ─── DISPOSE ─────────────────────────────────────────────────────────────
+
+  @override
+  void dispose() {
+    _authSubscription?.cancel();
+    super.dispose();
   }
 }

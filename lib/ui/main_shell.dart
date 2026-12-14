@@ -1,5 +1,3 @@
-// lib/ui/main_shell.dart
-
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -7,7 +5,7 @@ import 'pages/add_hours_page.dart';
 import 'pages/dashboard_page.dart';
 import 'pages/manage_companies_page.dart';
 import 'pages/settings_page.dart';
-import 'providers/data_cache_provider.dart'; // IMPORT AGGIUNTO QUI!
+import 'providers/data_cache_provider.dart';
 
 class MainShell extends StatefulWidget {
   const MainShell({super.key});
@@ -19,7 +17,7 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> {
   int _selectedIndex = 0;
 
-  // IndexedStack keeps page state alive — no const, so providers can rebuild.
+  // Mantiene lo stato delle pagine.
   final List<Widget> _pages = const [
     DashboardPage(),
     AddHoursPage(),
@@ -28,14 +26,20 @@ class _MainShellState extends State<MainShell> {
   ];
 
   Future<void> _onItemTapped(int index) async {
-    // When returning to Dashboard or Companies, reload fresh data from cache.
+    // Aggiorna i dati e genera eventuali turni mancanti.
     if (index == 0 || index == 2) {
       if (mounted) {
-        await context.read<DataCacheProvider>().refresh();
+        await context
+            .read<DataCacheProvider>()
+            .refreshAndGenerate();
       }
     }
 
-    if (mounted) setState(() => _selectedIndex = index);
+    if (mounted) {
+      setState(() {
+        _selectedIndex = index;
+      });
+    }
   }
 
   @override
@@ -51,10 +55,22 @@ class _MainShellState extends State<MainShell> {
             bottomNavigationBar: BottomNavigationBar(
               type: BottomNavigationBarType.fixed,
               items: const [
-                BottomNavigationBarItem(icon: Icon(Icons.dashboard),  label: 'Dashboard'),
-                BottomNavigationBarItem(icon: Icon(Icons.add_circle), label: 'Aggiungi'),
-                BottomNavigationBarItem(icon: Icon(Icons.business),   label: 'Aziende'),
-                BottomNavigationBarItem(icon: Icon(Icons.settings),   label: 'Impostazioni'),
+                BottomNavigationBarItem(
+                  icon: Icon(Icons.dashboard),
+                  label: 'Dashboard',
+                ),
+                BottomNavigationBarItem(
+                  icon: Icon(Icons.add_circle),
+                  label: 'Aggiungi',
+                ),
+                BottomNavigationBarItem(
+                  icon: Icon(Icons.business),
+                  label: 'Aziende',
+                ),
+                BottomNavigationBarItem(
+                  icon: Icon(Icons.settings),
+                  label: 'Impostazioni',
+                ),
               ],
               currentIndex: _selectedIndex,
               onTap: _onItemTapped,
@@ -69,13 +85,32 @@ class _MainShellState extends State<MainShell> {
                   onDestinationSelected: _onItemTapped,
                   labelType: NavigationRailLabelType.all,
                   destinations: const [
-                    NavigationRailDestination(icon: Icon(Icons.dashboard_outlined),  selectedIcon: Icon(Icons.dashboard),  label: Text('Dashboard')),
-                    NavigationRailDestination(icon: Icon(Icons.add_circle_outline),  selectedIcon: Icon(Icons.add_circle), label: Text('Aggiungi')),
-                    NavigationRailDestination(icon: Icon(Icons.business_outlined),   selectedIcon: Icon(Icons.business),   label: Text('Aziende')),
-                    NavigationRailDestination(icon: Icon(Icons.settings_outlined),   selectedIcon: Icon(Icons.settings),   label: Text('Impostazioni')),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.dashboard_outlined),
+                      selectedIcon: Icon(Icons.dashboard),
+                      label: Text('Dashboard'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.add_circle_outline),
+                      selectedIcon: Icon(Icons.add_circle),
+                      label: Text('Aggiungi'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.business_outlined),
+                      selectedIcon: Icon(Icons.business),
+                      label: Text('Aziende'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.settings_outlined),
+                      selectedIcon: Icon(Icons.settings),
+                      label: Text('Impostazioni'),
+                    ),
                   ],
                 ),
-                const VerticalDivider(thickness: 1, width: 1),
+                const VerticalDivider(
+                  thickness: 1,
+                  width: 1,
+                ),
                 Expanded(
                   child: IndexedStack(
                     index: _selectedIndex,
